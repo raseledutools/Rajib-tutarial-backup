@@ -1,0 +1,175 @@
+name: Build YouTube Premium Test APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/android/yt-premium-test/**'
+      - '.github/workflows/build-yt-premium-test.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      # caches dependencies AND build outputs between runs (incremental dex/merge steps get reused)
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-cleanup: on-success
+
+      - name: Create local.properties
+        run: echo "sdk.dir=$ANDROID_SDK_ROOT" > apps/android/yt-premium-test/local.properties
+
+      - name: Accept Android licenses
+        run: yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses || true
+
+      - name: Restore release keystore from secret
+        run: |
+          mkdir -p $HOME/.android
+          echo "${{ secrets.RELEASE_KEYSTORE_B64 }}" | base64 -d > $HOME/.android/rajib-release.jks
+          echo "Keystore size: $(wc -c < $HOME/.android/rajib-release.jks) bytes"
+
+      - name: Make gradlew executable
+        run: chmod +x apps/android/yt-premium-test/gradlew
+
+      - name: Set version from run number
+        run: |
+          sed -i "s/versionCode [0-9]*/versionCode ${{ github.run_number }}/" apps/android/yt-premium-test/app/build.gradle
+          sed -i "s/versionName \"[^\"]*\"/versionName \"1.${{ github.run_number }}\"/" apps/android/yt-premium-test/app/build.gradle
+          echo "VERSION_NAME=1.${{ github.run_number }}" >> $GITHUB_ENV
+          echo "TAG=ytp-v${{ github.run_number }}" >> $GITHUB_ENV
+
+      - name: Build Release APK
+        working-directory: apps/android/yt-premium-test
+        env:
+          STORE_FILE: /home/runner/.android/rajib-release.jks
+          STORE_PASS: ${{ secrets.RELEASE_STORE_PASS }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASS }}
+          PUSH_BACKEND_URL: ${{ secrets.PUSH_BACKEND_URL }}
+        run: ./gradlew assembleRelease --no-daemon --parallel --build-cache 2>&1 | tee /tmp/gradle_output.txt; exit ${PIPESTATUS[0]}
+
+      - name: Rename APK
+        run: |
+          OUT=apps/android/yt-premium-test/app/build/outputs/apk/release
+          if [ -f $OUT/app-release.apk ]; then cp $OUT/app-release.apk YouTubePremiumTest.apk
+          elif [ -f $OUT/app-release-unsigned.apk ]; then cp $OUT/app-release-unsigned.apk YouTubePremiumTest.apk
+          else echo "APK not found"; find apps/android/yt-premium-test/app/build/outputs -name "*.apk"; exit 1; fi
+          ls -lh YouTubePremiumTest.apk
+
+      - name: Push error log on failure
+        if: failure()
+        run: |
+          cp /tmp/gradle_output.txt gradle-error-ytpremium.txt || echo "build failed before gradle produced output" > gradle-error-ytpremium.txt
+          git config user.email "ci@github.com"
+          git config user.name "GitHub CI"
+          git add gradle-error-ytpremium.txt
+          git commit -m "ci: ytpremium gradle error log [skip ci]" || exit 0
+          git pull --rebase origin main || true
+          git push origin HEAD:main || true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubePremiumTest-${{ env.TAG }}
+          path: YouTubePremiumTest.apk
+          retention-days: 30
+
+      - name: Write version.txt for the in-app updater
+        if: success()
+        run: echo "${{ github.run_number }}" > version.txt
+
+      # "What's new" text shown in the update notification / dialog (edit apps/android/yt-premium-test/CHANGELOG.txt for each release)
+      - name: Write changelog.txt for the in-app updater
+        if: success()
+        run: |
+          if [ -f apps/android/yt-premium-test/CHANGELOG.txt ]; then cp apps/android/yt-premium-test/CHANGELOG.txt changelog.txt
+          else git log -1 --pretty=%s > changelog.txt; fi
+          cat changelog.txt
+
+      # make_latest: false -> this must NEVER become the repo's "latest" release:
+      # RajibTutorial.apk download links and the app's update checker use /releases/latest.
+      - name: Create GitHub Release (not latest)
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: "YouTube Premium Test ${{ env.VERSION_NAME }}"
+          body: |
+            ## YouTube Premium Test ${{ env.VERSION_NAME }}
+
+            YouTube in a WebView: ad blocking, background playback, ⬇ Save (offline videos).
+            Download **YouTubePremiumTest.apk** below and install (allow "Unknown sources" the first time).
+
+            - Build: #${{ github.run_number }}
+            - Commit: ${{ github.sha }}
+          files: |
+            YouTubePremiumTest.apk
+            changelog.txt
+          draft: false
+          prerelease: false
+          make_latest: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Fixed tag, overwritten on every build: the installed app reads version.txt + the APK from here.
+      - name: Update fixed "ytp-latest" release (used by the in-app updater)
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ytp-latest
+          name: "YouTube Premium Test (latest build)"
+          body: "Always the newest YouTube Premium Test build. Used by the app's auto-update."
+          files: |
+            YouTubePremiumTest.apk
+            version.txt
+            changelog.txt
+          draft: false
+          prerelease: false
+          make_latest: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Instant "update available" push to every installed phone (FCM topic ytp_update), same as the Rajib Tutorial app.
+      # Needs the FIREBASE_SERVICE_ACCOUNT secret (already used by the main app's workflow).
+      - name: Push update notification to phones (FCM)
+        if: success()
+        continue-on-error: true
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          RELEASE_TAG: ${{ env.TAG }}
+          RELEASE_CODE: ${{ github.run_number }}
+          FCM_TOPIC: ytp_update
+          FCM_LOG_FILE: fcm_push_log_ytp.txt
+        run: |
+          sleep 15
+          pip install --quiet google-auth requests
+          python3 scripts/send_update_push.py
+
+      - name: Save FCM push result to repo (fcm_push_log_ytp.txt)
+        if: always()
+        continue-on-error: true
+        run: |
+          [ -f fcm_push_log_ytp.txt ] || echo "FCM step did not produce a log (failed before sending) - run #${{ github.run_number }}" > fcm_push_log_ytp.txt
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add fcm_push_log_ytp.txt
+          git diff --cached --quiet && echo "No change" || git commit -m "ci: update fcm_push_log_ytp.txt [skip ci]"
+          git pull --rebase origin main || true
+          git push origin HEAD:main || true
